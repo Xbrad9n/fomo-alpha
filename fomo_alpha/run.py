@@ -198,13 +198,18 @@ def cmd_inspect(args):
 
 
 def cmd_watch(args):
-    """Mirror a wallet's trades: poll -> detect buys AND sells -> screen -> executor.
-    Dry-run by default. --live (with --yes-live) trades real SOL, all safety on."""
+    """Mirror one or more wallets' trades: poll -> detect buys AND sells -> screen ->
+    executor. Dry-run by default. --live (with --yes-live) trades real SOL, all safety
+    on. Multiple addresses share ONE Executor/CircuitBreaker in this single process, so
+    the daily cap etc. apply to the combined total across all watched wallets, not per
+    wallet — this is deliberate (avoids two processes racing on the same breaker file)."""
     import time
     from .helius import Helius
     from .executor import Executor, ExecConfig
     from .watcher import trade_signals_from_txns
     from .circuit_breaker import CircuitBreaker, BreakerConfig
+
+    addresses = args.addresses
 
     # ---- live-mode gating + safety ----
     live = getattr(args, "live", False)
@@ -223,8 +228,11 @@ def cmd_watch(args):
         print("=" * 60)
         print(f"🔴 LIVE MODE — real SOL from {pk}")
         print(f"   Only NEW trades will be copied (no history replay).")
-        print(f"   Caps: {args.size_sol} SOL/trade, {args.daily_cap} SOL/day, "
-              f"{args.max_positions} positions, stop-loss {int(args.stop_loss*100)}%.")
+        print(f"   Watching {len(addresses)} wallet(s): "
+              + ", ".join(a[:8] for a in addresses))
+        print(f"   Caps (COMBINED across all watched wallets): {args.size_sol} SOL/trade, "
+              f"{args.daily_cap} SOL/day, {args.max_positions} positions, "
+              f"stop-loss {int(args.stop_loss*100)}%.")
         print("=" * 60)
 
     h = Helius()
@@ -258,50 +266,54 @@ def cmd_watch(args):
             print(f"  {label} STOP {a['mint'][:12]}  -> {a['status']} "
                   f"(stop-loss: down past {int(args.stop_loss*100)}%)")
 
-    def process(sig, label):
+    def process(sig, label, src):
         if not sig.mint:
             return
+        tag = f"{label}[{src[:6]}]"
         if sig.action == "buy":
             if sig.mint in ex.holdings:
-                print(f"  {label} BUY  {sig.mint[:12]}  already holding - skip")
+                print(f"  {tag} BUY  {sig.mint[:12]}  already holding - skip")
                 return
             r = ex.buy(sig.mint, sig.mint[:6], args.size_sol)
-            print(f"  {label} BUY  {sig.mint[:12]}  screen={r.get('screen','?'):5} -> {r['status']}")
+            print(f"  {tag} BUY  {sig.mint[:12]}  screen={r.get('screen','?'):5} -> {r['status']}")
         else:  # sell - only mirror if WE hold it
             held = ex.holdings.get(sig.mint)
             if not held:
-                print(f"  {label} SELL {sig.mint[:12]}  they exited, we don't hold it - skip")
+                print(f"  {tag} SELL {sig.mint[:12]}  they exited, we don't hold it - skip")
                 return
             r = ex.sell(sig.mint, sig.mint[:6], held.tokens_raw)
-            print(f"  {label} SELL {sig.mint[:12]}  -> {r['status']} (mirrored their exit)")
+            print(f"  {tag} SELL {sig.mint[:12]}  -> {r['status']} (mirrored their exit)")
 
-    txns = h.address_transactions(args.address, tx_type="SWAP", limit=25) or []
-    seen = {tx.get("signature") for tx in txns}
+    seen = {}  # address -> set of seen tx signatures
+    for addr in addresses:
+        txns = h.address_transactions(addr, tx_type="SWAP", limit=25) or []
+        seen[addr] = {tx.get("signature") for tx in txns}
 
-    if args.replay > 0:
-        recent = list(reversed(trade_signals_from_txns(txns, args.address)))
-        recent = recent[-args.replay * 2:]   # oldest first, room for buys+sells
-        print(f"Replaying recent trades from {args.address[:8]} "
-              f"through the full mirror (DRY-RUN):\n")
-        for s in recent:
-            process(s, "REPLAY")
-        run_stops("REPLAY")
-        print(f"\n  open positions after replay: {len(ex.holdings)}")
+        if args.replay > 0:
+            recent = list(reversed(trade_signals_from_txns(txns, addr)))
+            recent = recent[-args.replay * 2:]   # oldest first, room for buys+sells
+            print(f"Replaying recent trades from {addr[:8]} through the full mirror (DRY-RUN):\n")
+            for s in recent:
+                process(s, "REPLAY", addr)
+            run_stops("REPLAY")
+            print(f"\n  open positions after replay: {len(ex.holdings)}")
 
     if args.once:
         print("\nBaseline set (--once). Full mirror + stop-loss verified - no live polling.")
         return
 
-    print(f"\nWatching {args.address[:8]} every {args.interval}s. Ctrl+C to stop.\n")
+    print(f"\nWatching {len(addresses)} wallet(s) every {args.interval}s: "
+          + ", ".join(a[:8] for a in addresses) + "  (Ctrl+C to stop)\n")
     try:
         while True:
             time.sleep(args.interval)
-            txns = h.address_transactions(args.address, tx_type="SWAP", limit=25) or []
-            new = [tx for tx in txns if tx.get("signature") not in seen]
-            for tx in reversed(new):     # oldest first
-                seen.add(tx.get("signature"))
-                for s in trade_signals_from_txns([tx], args.address):
-                    process(s, "NEW")
+            for addr in addresses:
+                txns = h.address_transactions(addr, tx_type="SWAP", limit=25) or []
+                new = [tx for tx in txns if tx.get("signature") not in seen[addr]]
+                for tx in reversed(new):     # oldest first
+                    seen[addr].add(tx.get("signature"))
+                    for s in trade_signals_from_txns([tx], addr):
+                        process(s, "NEW", addr)
             run_stops("NEW")             # check downside protection every cycle
     except KeyboardInterrupt:
         print("\nStopped watching.")
@@ -446,14 +458,18 @@ def main():
     ins.add_argument("address", help="wallet address to inspect")
     ins.add_argument("--max-tx", dest="max_tx", type=int, default=100, help="swaps to pull")
     ins.set_defaults(fn=cmd_inspect)
-    wt = sub.add_parser("watch", help="watch a wallet's buys, dry-run copy them")
-    wt.add_argument("address", help="wallet to watch (e.g. a validated veteran)")
+    wt = sub.add_parser("watch", help="watch one or more wallets' buys, dry-run copy them")
+    wt.add_argument("addresses", nargs="+",
+                     help="wallet(s) to watch (e.g. validated veterans); pass 2+ to "
+                          "mirror multiple wallets in one process with ONE shared "
+                          "circuit breaker (combined cap, not per-wallet)")
     wt.add_argument("--replay", type=int, default=3, help="process last N historical buys on start")
     wt.add_argument("--once", action="store_true", help="replay + baseline, no live loop")
     wt.add_argument("--interval", type=int, default=20, help="poll seconds")
     wt.add_argument("--size-sol", dest="size_sol", type=float, default=0.02, help="SOL per copied buy")
     wt.add_argument("--max-sol", dest="max_sol", type=float, default=0.05, help="hard cap")
-    wt.add_argument("--daily-cap", dest="daily_cap", type=float, default=0.10, help="max SOL deployable per day")
+    wt.add_argument("--daily-cap", dest="daily_cap", type=float, default=0.10,
+                     help="max SOL deployable per day, shared across ALL watched wallets")
     wt.add_argument("--max-positions", dest="max_positions", type=int, default=3, help="max open positions")
     wt.add_argument("--max-trades", dest="max_trades", type=int, default=10, help="max trades per day")
     wt.add_argument("--stop-loss", dest="stop_loss", type=float, default=0.35, help="exit a position down this fraction, e.g. 0.35 for 35 percent")

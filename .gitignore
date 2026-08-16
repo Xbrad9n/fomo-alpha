@@ -9,6 +9,7 @@ fomo_breaker.json
 smart_money.json
 fomo_sample_*.json
 fomo.family.har
+*.log
 
 # python
 __pycache__/
