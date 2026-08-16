@@ -1,0 +1,3 @@
+requests>=2.31
+solders>=0.21     # Solana keypair + transaction signing (executor)
+base58>=2.1       # key encoding

@@ -1,0 +1,21 @@
+# CRITICAL: never commit secrets or the wallet key
+*.key
+.env
+fomo_wallet.json
+
+# runtime state - regenerated, not source
+fomo_trades.jsonl
+fomo_breaker.json
+smart_money.json
+fomo_sample_*.json
+fomo.family.har
+
+# python
+__pycache__/
+fomo_alpha/__pycache__/
+*.pyc
+.venv/
+venv/
+
+# os
+.DS_Store
