@@ -6,6 +6,7 @@ fomo_wallet.json
 # runtime state - regenerated, not source
 fomo_trades.jsonl
 fomo_breaker.json
+fomo_heartbeat.json
 smart_money.json
 fomo_sample_*.json
 fomo.family.har

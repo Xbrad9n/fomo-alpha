@@ -304,9 +304,25 @@ def cmd_watch(args):
 
     print(f"\nWatching {len(addresses)} wallet(s) every {args.interval}s: "
           + ", ".join(a[:8] for a in addresses) + "  (Ctrl+C to stop)\n")
+
+    from datetime import datetime, timezone
+    def heartbeat(last_error=None):
+        try:
+            json.dump({
+                "ts_iso": datetime.now(timezone.utc).isoformat(),
+                "interval": args.interval,
+                "addresses": addresses,
+                "live": live,
+                "last_error": last_error,
+            }, open("fomo_heartbeat.json", "w"))
+        except OSError:
+            pass
+
+    heartbeat()
     try:
         while True:
             time.sleep(args.interval)
+            cycle_error = None
             for addr in addresses:
                 try:
                     txns = h.address_transactions(addr, tx_type="SWAP", limit=25) or []
@@ -318,13 +334,18 @@ def cmd_watch(args):
                 except Exception as e:
                     # A transient API hiccup (timeout, 5xx, etc.) must never kill an
                     # unattended live loop - log it and keep polling the other wallets.
+                    cycle_error = f"{addr[:8]}: {type(e).__name__}: {e}"
                     print(f"  [WARN] poll error on {addr[:8]}: {type(e).__name__}: {e}")
             try:
                 run_stops("NEW")         # check downside protection every cycle
             except Exception as e:
+                cycle_error = f"stop-loss check: {type(e).__name__}: {e}"
                 print(f"  [WARN] stop-loss check error: {type(e).__name__}: {e}")
+            heartbeat(cycle_error)
     except KeyboardInterrupt:
         print("\nStopped watching.")
+    finally:
+        heartbeat("process stopped")
 
 
 def cmd_livebuy(args):

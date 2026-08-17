@@ -16,6 +16,7 @@ from http.server import BaseHTTPRequestHandler
 
 TRADES_LOG = "fomo_trades.jsonl"
 BREAKER_FILE = "fomo_breaker.json"
+HEARTBEAT_FILE = "fomo_heartbeat.json"
 
 
 def _lan_ip():
@@ -53,9 +54,36 @@ def _read_breaker():
     return {}
 
 
+def _watcher_health():
+    """Is the watch loop actually alive? Judged by heartbeat file freshness,
+    not just presence — a crashed process leaves the file in place but stale."""
+    if not os.path.exists(HEARTBEAT_FILE):
+        return {"status": "unknown", "detail": "no watcher has run yet"}
+    try:
+        hb = json.load(open(HEARTBEAT_FILE))
+    except Exception:
+        return {"status": "unknown", "detail": "heartbeat file unreadable"}
+    try:
+        ts = datetime.fromisoformat(hb["ts_iso"])
+    except Exception:
+        return {"status": "unknown", "detail": "bad heartbeat timestamp"}
+    age_s = (datetime.now(timezone.utc) - ts).total_seconds()
+    stale_after = max(60, (hb.get("interval") or 20) * 3)
+    if hb.get("last_error") == "process stopped":
+        return {"status": "down", "detail": "watcher process stopped", "age_s": age_s}
+    if age_s > stale_after:
+        return {"status": "down", "detail": f"no heartbeat in {int(age_s)}s "
+                 f"(expected every ~{hb.get('interval', 20)}s) — watcher likely crashed",
+                 "age_s": age_s}
+    if hb.get("last_error"):
+        return {"status": "warn", "detail": hb["last_error"], "age_s": age_s}
+    return {"status": "ok", "detail": "polling normally", "age_s": age_s}
+
+
 def collect_data(wallet=None, helius=None):
     trades = _read_trades()
     breaker = _read_breaker()
+    watcher = _watcher_health()
     buys = [t for t in trades if t.get("action") == "buy"
             and t.get("status") in ("would_buy", "sent")]
     sells = [t for t in trades if t.get("action") == "sell"
@@ -71,6 +99,7 @@ def collect_data(wallet=None, helius=None):
     return {
         "mode": mode,
         "breaker": breaker,
+        "watcher": watcher,
         "balance": bal,
         "wallet": wallet,
         "counts": {"total": len(trades), "buys": len(buys),
@@ -109,6 +138,10 @@ HTML = r"""<!DOCTYPE html>
   .upd{font-size:11px;color:var(--mut);text-align:right;margin-bottom:14px}
   .halt{background:rgba(255,92,114,.15);border:1px solid var(--red);color:var(--red);
     padding:10px 12px;border-radius:12px;font-weight:600;font-size:13px;margin-bottom:12px}
+  .watchdown{background:rgba(255,92,114,.15);border:1px solid var(--red);color:var(--red);
+    padding:10px 12px;border-radius:12px;font-weight:600;font-size:13px;margin-bottom:12px}
+  .watchwarn{background:rgba(255,181,71,.13);border:1px solid var(--amb);color:var(--amb);
+    padding:10px 12px;border-radius:12px;font-weight:600;font-size:13px;margin-bottom:12px}
   .grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:14px}
   .tile{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px 14px}
   .tile .lab{font-size:11px;color:var(--mut);text-transform:uppercase;letter-spacing:.5px}
@@ -143,6 +176,7 @@ HTML = r"""<!DOCTYPE html>
     <span id="mode" class="mode IDLE">IDLE</span>
   </header>
   <div id="upd" class="upd"></div>
+  <div id="watcher"></div>
   <div id="halt"></div>
   <div id="tiles"></div>
   <div class="sect">Decisions &amp; reasoning</div>
@@ -193,6 +227,14 @@ async function tick(){
     $('upd').textContent='updated '+d.updated+' · '+d.counts.total+' decisions logged';
     const b=d.breaker||{};
     $('halt').innerHTML = b.halted ? `<div class="halt">🛑 HALTED — ${b.halt_reason||''}</div>` : '';
+    const w=d.watcher||{};
+    if(w.status==='down')
+      $('watcher').innerHTML=`<div class="watchdown">🔴 WATCHER DOWN — ${w.detail||'not polling'}</div>`;
+    else if(w.status==='warn')
+      $('watcher').innerHTML=`<div class="watchwarn">⚠️ watcher had a hiccup — ${w.detail||''}</div>`;
+    else if(w.status==='unknown')
+      $('watcher').innerHTML=`<div class="watchwarn">⚠️ watcher status unknown — ${w.detail||''}</div>`;
+    else $('watcher').innerHTML='';
     const cap=b.day?b:{};
     let tiles='<div class="grid">';
     if(d.balance!==null&&d.balance!==undefined)
