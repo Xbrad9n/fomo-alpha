@@ -308,13 +308,21 @@ def cmd_watch(args):
         while True:
             time.sleep(args.interval)
             for addr in addresses:
-                txns = h.address_transactions(addr, tx_type="SWAP", limit=25) or []
-                new = [tx for tx in txns if tx.get("signature") not in seen[addr]]
-                for tx in reversed(new):     # oldest first
-                    seen[addr].add(tx.get("signature"))
-                    for s in trade_signals_from_txns([tx], addr):
-                        process(s, "NEW", addr)
-            run_stops("NEW")             # check downside protection every cycle
+                try:
+                    txns = h.address_transactions(addr, tx_type="SWAP", limit=25) or []
+                    new = [tx for tx in txns if tx.get("signature") not in seen[addr]]
+                    for tx in reversed(new):     # oldest first
+                        seen[addr].add(tx.get("signature"))
+                        for s in trade_signals_from_txns([tx], addr):
+                            process(s, "NEW", addr)
+                except Exception as e:
+                    # A transient API hiccup (timeout, 5xx, etc.) must never kill an
+                    # unattended live loop - log it and keep polling the other wallets.
+                    print(f"  [WARN] poll error on {addr[:8]}: {type(e).__name__}: {e}")
+            try:
+                run_stops("NEW")         # check downside protection every cycle
+            except Exception as e:
+                print(f"  [WARN] stop-loss check error: {type(e).__name__}: {e}")
     except KeyboardInterrupt:
         print("\nStopped watching.")
 
