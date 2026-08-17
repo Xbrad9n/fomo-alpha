@@ -11,6 +11,7 @@ import json
 import os
 import socket
 import socketserver
+import time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler
 
@@ -80,10 +81,73 @@ def _watcher_health():
     return {"status": "ok", "detail": "polling normally", "age_s": age_s}
 
 
+def _reconstruct_holdings():
+    """Rebuild currently-open LIVE positions by diffing buys vs sells in the
+    trade log. Necessary because the executor's holdings dict only lives in
+    whichever process opened it (watch, spec-trade) - the log is the one
+    thing every process shares, so it's the only cross-process source of
+    truth the dashboard has."""
+    trades = _read_trades(limit=5000)
+    per_mint = {}
+    for t in reversed(trades):   # oldest first (_read_trades returns newest-first)
+        if t.get("mode") != "LIVE" or t.get("status") != "sent":
+            continue
+        mint = t.get("mint")
+        if not mint:
+            continue
+        p = per_mint.setdefault(mint, {"symbol": t.get("symbol") or mint[:6],
+                                        "tokens_raw": 0, "entry_sol": 0.0})
+        if t.get("action") == "buy":
+            p["tokens_raw"] += t.get("expected_tokens_raw") or 0
+            p["entry_sol"] += t.get("size_sol") or 0.0
+        elif t.get("action") == "sell":
+            sold = t.get("tokens_raw") or 0
+            if p["tokens_raw"] > 0:
+                p["entry_sol"] *= max(0.0, 1 - min(1.0, sold / p["tokens_raw"]))
+            p["tokens_raw"] -= sold
+    return {m: v for m, v in per_mint.items() if v["tokens_raw"] > 0}
+
+
+_HOLDINGS_CACHE = {"ts": 0.0, "data": []}
+_HOLDINGS_CACHE_TTL = 15   # seconds - live-price lookups hit Jupiter; don't do
+                           # one per dashboard poll (every 4s) or every client
+
+
+def _holdings_with_prices():
+    now = time.time()
+    if now - _HOLDINGS_CACHE["ts"] < _HOLDINGS_CACHE_TTL:
+        return _HOLDINGS_CACHE["data"]
+    positions = _reconstruct_holdings()
+    out = []
+    if positions:
+        from . import jupiter
+        for mint, p in positions.items():
+            cur_sol = None
+            try:
+                ok, q = jupiter.quote(mint, jupiter.WSOL, int(p["tokens_raw"]))
+                if ok:
+                    cur_sol = int(q.get("outAmount", 0)) / 1_000_000_000
+            except Exception:
+                cur_sol = None
+            pnl_pct = (cur_sol / p["entry_sol"] - 1) * 100 if (
+                cur_sol is not None and p["entry_sol"] > 0) else None
+            out.append({
+                "mint": mint, "symbol": p["symbol"],
+                "entry_sol": round(p["entry_sol"], 6),
+                "current_sol": round(cur_sol, 6) if cur_sol is not None else None,
+                "pnl_pct": round(pnl_pct, 1) if pnl_pct is not None else None,
+            })
+    out.sort(key=lambda h: h["entry_sol"], reverse=True)
+    _HOLDINGS_CACHE["ts"] = now
+    _HOLDINGS_CACHE["data"] = out
+    return out
+
+
 def collect_data(wallet=None, helius=None):
     trades = _read_trades()
     breaker = _read_breaker()
     watcher = _watcher_health()
+    holdings = _holdings_with_prices()
     buys = [t for t in trades if t.get("action") == "buy"
             and t.get("status") in ("would_buy", "sent")]
     sells = [t for t in trades if t.get("action") == "sell"
@@ -100,6 +164,7 @@ def collect_data(wallet=None, helius=None):
         "mode": mode,
         "breaker": breaker,
         "watcher": watcher,
+        "holdings": holdings,
         "balance": bal,
         "wallet": wallet,
         "counts": {"total": len(trades), "buys": len(buys),
@@ -169,6 +234,19 @@ HTML = r"""<!DOCTYPE html>
   .meta{font-size:10px;color:var(--mut);margin-top:7px;font-variant-numeric:tabular-nums}
   .meta a{color:var(--blu);text-decoration:none}
   .empty{text-align:center;color:var(--mut);padding:40px 0;font-size:13px}
+  .hold{display:flex;flex-direction:column;gap:8px}
+  .hcard{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px 14px}
+  .hrow{display:flex;align-items:baseline;justify-content:space-between;gap:8px}
+  .hsym{font-weight:700;font-size:15px}
+  .hpnl{font-size:15px;font-weight:800;font-variant-numeric:tabular-nums}
+  .hpnl.up{color:var(--grn)} .hpnl.down{color:var(--red)} .hpnl.flat{color:var(--mut)}
+  .hsub{font-size:11px;color:var(--mut);margin-top:2px;font-variant-numeric:tabular-nums}
+  .hbar{position:relative;height:8px;background:var(--card2);border-radius:4px;margin-top:10px;overflow:hidden}
+  .hbar .zero{position:absolute;top:0;bottom:0;width:2px;background:var(--line)}
+  .hbar .fill{position:absolute;top:0;bottom:0;border-radius:4px}
+  .hbar .fill.up{background:var(--grn)} .hbar .fill.down{background:var(--red)}
+  .card.group{opacity:.6}
+  .act.refused{background:rgba(132,147,168,.15);color:var(--mut)}
 </style></head>
 <body><div class="wrap">
   <header>
@@ -179,6 +257,8 @@ HTML = r"""<!DOCTYPE html>
   <div id="watcher"></div>
   <div id="halt"></div>
   <div id="tiles"></div>
+  <div class="sect">Live holdings</div>
+  <div id="holdings" class="hold"><div class="empty">No open positions</div></div>
   <div class="sect">Decisions &amp; reasoning</div>
   <div id="feed" class="feed"><div class="empty">Waiting for activity…</div></div>
 </div>
@@ -191,6 +271,61 @@ function tile(lab,val,sub,a,b){
   return `<div class="tile"><div class="lab">${lab}</div>
     <div class="val">${val} <small>${sub||''}</small></div>
     ${b!==undefined?`<div class="bar"><i class="${barCls(p)}" style="width:${p}%"></i></div>`:''}
+  </div>`;
+}
+function pnlBar(pnl){
+  if(pnl===null||pnl===undefined) return '';
+  const MIN=-100, MAX=300;
+  const clamp=v=>Math.max(MIN,Math.min(MAX,v));
+  const toPos=v=>(clamp(v)-MIN)/(MAX-MIN)*100;
+  const zero=toPos(0), val=toPos(pnl);
+  const left=Math.min(zero,val), width=Math.max(1,Math.abs(val-zero));
+  const cls=pnl>=0?'up':'down';
+  return `<div class="hbar"><div class="zero" style="left:${zero}%"></div>
+    <div class="fill ${cls}" style="left:${left}%;width:${width}%"></div></div>`;
+}
+function holdCard(h){
+  const pnl=h.pnl_pct;
+  const has=pnl!==null&&pnl!==undefined;
+  const pnlCls=!has?'flat':(pnl>=0?'up':'down');
+  const pnlTxt=!has?'—':(pnl>=0?'+':'')+pnl.toFixed(1)+'%';
+  const cur=h.current_sol!==null&&h.current_sol!==undefined
+    ? ` · now ${h.current_sol.toFixed(4)} SOL` : '';
+  return `<div class="hcard">
+    <div class="hrow"><span class="hsym">${h.symbol}</span><span class="hpnl ${pnlCls}">${pnlTxt}</span></div>
+    <div class="hsub">entry ${h.entry_sol.toFixed(4)} SOL${cur}</div>
+    ${pnlBar(pnl)}
+  </div>`;
+}
+function groupFeed(items){
+  const out=[]; let i=0;
+  while(i<items.length){
+    const cur=items[i];
+    if(cur.status==='refused'){
+      let j=i, group=[cur];
+      while(j+1<items.length && items[j+1].status==='refused' && items[j+1].reason===cur.reason){
+        j++; group.push(items[j]);
+      }
+      if(group.length>=2){ out.push({__group:true, items:group}); i=j+1; continue; }
+    }
+    out.push(cur); i++;
+  }
+  return out;
+}
+function groupCard(g){
+  const items=g.items;
+  const syms=[...new Set(items.map(d=>d.symbol||(d.mint||'').slice(0,6)))];
+  const shown=syms.slice(0,3).join(', ')+(syms.length>3?` +${syms.length-3} more`:'');
+  const reason=items[0].reason||'';
+  const tNew=items[0].ts_iso?items[0].ts_iso.slice(11,19)+'Z':'';
+  const tOld=items[items.length-1].ts_iso?items[items.length-1].ts_iso.slice(11,19)+'Z':'';
+  return `<div class="card group">
+    <div class="row1">
+      <div class="tok"><span class="act refused">×${items.length}</span>refused</div>
+      <span class="badge no">skipped</span>
+    </div>
+    <div class="reason">${reason}</div>
+    <div class="meta">${shown} · ${tOld}–${tNew}</div>
   </div>`;
 }
 function checkPill(c){
@@ -248,8 +383,15 @@ async function tick(){
       tile('Buys',d.counts.buys,'')+tile('Sells',d.counts.sells,'')+
       tile('Refused',d.counts.refused,'')+tile('Fails',(cap.consecutive_fails||0),'/3')+'</div>';
     $('tiles').innerHTML=tiles;
+    const holdings=d.holdings||[];
+    $('holdings').innerHTML = holdings.length
+      ? holdings.map(holdCard).join('')
+      : '<div class="empty">No open positions</div>';
     const feed=d.decisions||[];
-    $('feed').innerHTML = feed.length ? feed.map(card).join('') : '<div class="empty">Waiting for activity…</div>';
+    const grouped=groupFeed(feed);
+    $('feed').innerHTML = grouped.length
+      ? grouped.map(g=>g.__group?groupCard(g):card(g)).join('')
+      : '<div class="empty">Waiting for activity…</div>';
   }catch(e){ $('upd').textContent='reconnecting…'; }
 }
 tick(); setInterval(tick, 4000);
