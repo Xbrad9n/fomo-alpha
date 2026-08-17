@@ -410,6 +410,7 @@ def cmd_spectrade(args):
     profit target (de-risk / lock in gains), let the rest ride with a trailing
     stop, hard stop-loss active the whole time. Independent of the copy-bot's
     circuit breaker (no shared state file) - this is a standalone position."""
+    import os
     import time
     from datetime import datetime, timezone
     from .helius import Helius
@@ -417,62 +418,96 @@ def cmd_spectrade(args):
     from .executor import Executor, ExecConfig
     from . import jupiter
 
-    if not args.yes_live:
-        print("⚠️  This spends REAL SOL. Re-run with --yes-live to confirm.")
-        print(f"     {args.sol} SOL of {args.symbol} ({args.mint}), "
-              f"tier1 {int(args.tier1_frac*100)}% off at +{int(args.tier1_gain*100)}%, "
-              f"trailing stop {int(args.trail_dd*100)}% off peak, "
-              f"hard stop-loss -{int(args.stop_loss*100)}%.")
-        return
-
+    h = Helius()
     pk = pubkey()
     if pk is None:
         print("No wallet found. Create one first: wallet-new")
         return
     kp = load()
-    h = Helius()
     ex = Executor(helius=h, keypair=kp,
-                  cfg=ExecConfig(dry_run=False, max_trade_sol=max(args.sol, args.max_sol),
+                  cfg=ExecConfig(dry_run=False, max_trade_sol=max(args.sol or 0, args.max_sol),
                                  slippage_bps=args.slippage_bps))
 
-    print(f"LIVE buy: {args.sol} SOL of {args.symbol} ({args.mint[:8]}) from {pk[:8]}… "
-          f"(screening first)…")
-    r = ex.buy(args.mint, args.symbol, args.sol)
-    print(json.dumps(r, indent=2, default=str))
-    if r.get("status") != "sent":
-        print("\nNot sent — refused by the safety screen or no route. Nothing spent.")
-        return
-    print(f"\n✅ Entry sent. https://solscan.io/tx/{r['txid']}")
+    if args.resume:
+        if not os.path.exists(args.state_file):
+            print(f"--resume given but {args.state_file} doesn't exist — nothing to resume.")
+            return
+        state = json.load(open(args.state_file))
+        if state.get("tokens_raw_remaining", 0) <= 0:
+            print(f"{args.state_file} shows this position already closed — nothing to resume.")
+            return
+        p = state["params"]
+        print(f"Resuming existing position from {args.state_file}: "
+              f"{state['symbol']} ({state['mint'][:8]}), "
+              f"{state['tokens_raw_remaining']} raw units remaining, "
+              f"tier1_done={state['tier1_done']}. No new buy — monitoring only.\n"
+              f"Rule (from saved state, not CLI flags): tier1 {int(p['tier1_frac']*100)}% off "
+              f"at +{int(p['tier1_gain']*100)}%, trailing {int(p['trail_dd']*100)}% off peak, "
+              f"hard stop-loss -{int(p['stop_loss']*100)}%.\n")
+    else:
+        if args.sol is None:
+            print("--sol is required unless --resume is set.")
+            return
+        if not args.yes_live:
+            print("⚠️  This spends REAL SOL. Re-run with --yes-live to confirm.")
+            print(f"     {args.sol} SOL of {args.symbol} ({args.mint}), "
+                  f"tier1 {int(args.tier1_frac*100)}% off at +{int(args.tier1_gain*100)}%, "
+                  f"trailing stop {int(args.trail_dd*100)}% off peak, "
+                  f"hard stop-loss -{int(args.stop_loss*100)}%.")
+            return
 
-    # get REAL post-fill holdings rather than trust the pre-trade quote estimate
-    entry_sol = r["size_sol"]
-    tokens_raw = None
-    decimals = 0
-    for attempt in range(6):
-        time.sleep(3)
-        try:
-            raw, dec = h.token_balance(pk, args.mint)
-            if raw and raw > 0:
-                tokens_raw, decimals = raw, dec
-                break
-        except Exception:
-            pass
-    if not tokens_raw:
-        print("\n⚠️  Could not confirm on-chain token balance after the buy — "
-              "check solscan manually. Not starting the auto-exit monitor "
-              "(would have no accurate holding to track).")
-        return
+        print(f"LIVE buy: {args.sol} SOL of {args.symbol} ({args.mint[:8]}) from {pk[:8]}… "
+              f"(screening first)…")
+        r = ex.buy(args.mint, args.symbol, args.sol)
+        print(json.dumps(r, indent=2, default=str))
+        if r.get("status") != "sent":
+            print("\nNot sent — refused by the safety screen or no route. Nothing spent.")
+            return
+        print(f"\n✅ Entry sent. https://solscan.io/tx/{r['txid']}")
 
-    entry_sol_per_unit = entry_sol / tokens_raw
-    state = {
-        "mint": args.mint, "symbol": args.symbol, "decimals": decimals,
-        "entry_sol_total": entry_sol, "entry_sol_per_unit": entry_sol_per_unit,
-        "tokens_raw_remaining": tokens_raw, "tier1_done": False,
-        "peak_sol_since_tier1": None,
-        "params": {"tier1_gain": args.tier1_gain, "tier1_frac": args.tier1_frac,
-                   "trail_dd": args.trail_dd, "stop_loss": args.stop_loss},
-        "started_ts": datetime.now(timezone.utc).isoformat(),
-    }
+        # get REAL post-fill holdings rather than trust the pre-trade quote estimate
+        entry_sol = r["size_sol"]
+        tokens_raw = None
+        decimals = 0
+        for attempt in range(6):
+            time.sleep(3)
+            try:
+                raw, dec = h.token_balance(pk, args.mint)
+                if raw and raw > 0:
+                    tokens_raw, decimals = raw, dec
+                    break
+            except Exception:
+                pass
+        if not tokens_raw:
+            print("\n⚠️  Could not confirm on-chain token balance after the buy — "
+                  "check solscan manually. Not starting the auto-exit monitor "
+                  "(would have no accurate holding to track).")
+            return
+
+        entry_sol_per_unit = entry_sol / tokens_raw
+        state = {
+            "mint": args.mint, "symbol": args.symbol, "decimals": decimals,
+            "entry_sol_total": entry_sol, "entry_sol_per_unit": entry_sol_per_unit,
+            "tokens_raw_remaining": tokens_raw, "tier1_done": False,
+            "peak_sol_since_tier1": None,
+            "params": {"tier1_gain": args.tier1_gain, "tier1_frac": args.tier1_frac,
+                       "trail_dd": args.trail_dd, "stop_loss": args.stop_loss},
+            "started_ts": datetime.now(timezone.utc).isoformat(),
+        }
+        print(f"\nHolding confirmed: {tokens_raw} raw units ({decimals} decimals). "
+              f"Starting auto-exit monitor, checking every {args.interval}s.\n"
+              f"  tier1: sell {int(args.tier1_frac*100)}% at +{int(args.tier1_gain*100)}% gain\n"
+              f"  trail: after tier1, exit rest if it pulls back {int(args.trail_dd*100)}% from peak\n"
+              f"  hard stop-loss: -{int(args.stop_loss*100)}% from entry, active throughout\n"
+              f"Ctrl+C to stop (position stays open; state saved to {args.state_file}).\n")
+
+    # source the live rule from the saved state, not CLI args - this is what
+    # makes --resume safe even if invoked with different flags than the
+    # original run
+    mint, symbol = state["mint"], state["symbol"]
+    p = state["params"]
+    tier1_gain, tier1_frac = p["tier1_gain"], p["tier1_frac"]
+    trail_dd, stop_loss = p["trail_dd"], p["stop_loss"]
 
     def save_state(extra=None):
         s = dict(state)
@@ -484,18 +519,12 @@ def cmd_spectrade(args):
             pass
 
     save_state()
-    print(f"\nHolding confirmed: {tokens_raw} raw units ({decimals} decimals). "
-          f"Starting auto-exit monitor, checking every {args.interval}s.\n"
-          f"  tier1: sell {int(args.tier1_frac*100)}% at +{int(args.tier1_gain*100)}% gain\n"
-          f"  trail: after tier1, exit rest if it pulls back {int(args.trail_dd*100)}% from peak\n"
-          f"  hard stop-loss: -{int(args.stop_loss*100)}% from entry, active throughout\n"
-          f"Ctrl+C to stop (position stays open; state saved to {args.state_file}).\n")
 
     try:
         while True:
             time.sleep(args.interval)
             try:
-                ok, q = jupiter.quote(args.mint, jupiter.WSOL,
+                ok, q = jupiter.quote(mint, jupiter.WSOL,
                                       state["tokens_raw_remaining"],
                                       slippage_bps=args.slippage_bps)
                 if not ok:
@@ -507,21 +536,21 @@ def cmd_spectrade(args):
 
                 if not state["tier1_done"]:
                     print(f"  value={cur_sol:.5f} SOL  pnl={pnl_pct:+.1f}%  (pre-tier1)")
-                    if cur_sol <= cost_basis * (1 - args.stop_loss):
-                        r = ex.sell(args.mint, args.symbol, state["tokens_raw_remaining"])
+                    if cur_sol <= cost_basis * (1 - stop_loss):
+                        r = ex.sell(mint, symbol, state["tokens_raw_remaining"])
                         print(f"  🛑 HARD STOP hit -> {r.get('status')}  {json.dumps(r, default=str)}")
                         state["tokens_raw_remaining"] = 0
                         save_state()
                         break
-                    if pnl_pct / 100 >= args.tier1_gain:
-                        sell_amt = int(state["tokens_raw_remaining"] * args.tier1_frac)
-                        r = ex.sell(args.mint, args.symbol, sell_amt)
-                        print(f"  💰 TIER1 hit (+{pnl_pct:.1f}%) -> sold {int(args.tier1_frac*100)}% "
+                    if pnl_pct / 100 >= tier1_gain:
+                        sell_amt = int(state["tokens_raw_remaining"] * tier1_frac)
+                        r = ex.sell(mint, symbol, sell_amt)
+                        print(f"  💰 TIER1 hit (+{pnl_pct:.1f}%) -> sold {int(tier1_frac*100)}% "
                               f"-> {r.get('status')}  {json.dumps(r, default=str)}")
                         if r.get("status") == "sent":
                             state["tokens_raw_remaining"] -= sell_amt
                             state["tier1_done"] = True
-                            state["peak_sol_since_tier1"] = cur_sol * (1 - args.tier1_frac)
+                            state["peak_sol_since_tier1"] = cur_sol * (1 - tier1_frac)
                             save_state()
                 else:
                     peak = state["peak_sol_since_tier1"] or cur_sol
@@ -532,11 +561,11 @@ def cmd_spectrade(args):
                     dd_from_peak = 1 - (cur_sol / peak) if peak else 0.0
                     print(f"  value={cur_sol:.5f} SOL  pnl={pnl_pct:+.1f}%  "
                           f"peak={peak:.5f}  dd_from_peak={dd_from_peak*100:.1f}%  (post-tier1)")
-                    hard_stop = cur_sol <= cost_basis * (1 - args.stop_loss)
-                    trail_stop = dd_from_peak >= args.trail_dd
+                    hard_stop = cur_sol <= cost_basis * (1 - stop_loss)
+                    trail_stop = dd_from_peak >= trail_dd
                     if hard_stop or trail_stop:
                         reason = "HARD STOP" if hard_stop else "TRAILING STOP"
-                        r = ex.sell(args.mint, args.symbol, state["tokens_raw_remaining"])
+                        r = ex.sell(mint, symbol, state["tokens_raw_remaining"])
                         print(f"  🏁 {reason} hit -> {r.get('status')}  {json.dumps(r, default=str)}")
                         state["tokens_raw_remaining"] = 0
                         save_state()
@@ -545,8 +574,9 @@ def cmd_spectrade(args):
                 print(f"  [WARN] monitor cycle error: {type(e).__name__}: {e}")
     except KeyboardInterrupt:
         print("\nMonitor stopped (Ctrl+C) — position left open, state saved. "
-              f"Re-run isn't wired to resume yet; check {args.state_file} and "
-              "solscan for current status.")
+              f"Re-run with --resume to continue monitoring: "
+              f"python3 -m fomo_alpha.run spec-trade {mint} {symbol} --resume --yes-live "
+              f"--state-file {args.state_file}")
         return
 
     print("\nPosition closed. Final state:")
@@ -730,7 +760,7 @@ def main():
     st = sub.add_parser("spec-trade", help="one speculative entry + automated tiered exit (gated --yes-live)")
     st.add_argument("mint", help="token mint to buy")
     st.add_argument("symbol", help="label for the token")
-    st.add_argument("--sol", type=float, required=True, help="SOL to spend on entry")
+    st.add_argument("--sol", type=float, default=None, help="SOL to spend on entry (required unless --resume)")
     st.add_argument("--max-sol", dest="max_sol", type=float, default=0.25, help="hard cap (safety clamp, not a target)")
     st.add_argument("--tier1-gain", dest="tier1_gain", type=float, default=0.5, help="take partial profit once up this fraction, e.g. 0.5 = +50%%")
     st.add_argument("--tier1-frac", dest="tier1_frac", type=float, default=0.5, help="fraction of the position to sell at tier1")
@@ -739,6 +769,7 @@ def main():
     st.add_argument("--interval", type=int, default=25, help="poll seconds")
     st.add_argument("--slippage-bps", dest="slippage_bps", type=int, default=150, help="max slippage, basis points")
     st.add_argument("--state-file", dest="state_file", default="fomo_spec_state.json", help="where to persist position state")
+    st.add_argument("--resume", action="store_true", help="don't buy - resume monitoring an existing open position from --state-file (rule/holding come from the saved state, not these flags)")
     st.add_argument("--yes-live", dest="yes_live", action="store_true", help="REQUIRED to actually spend")
     st.set_defaults(fn=cmd_spectrade)
     lb = sub.add_parser("livebuy", help="ONE real buy (gated behind --yes-live)")

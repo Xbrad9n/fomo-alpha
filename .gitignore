@@ -7,6 +7,7 @@ fomo_wallet.json
 fomo_trades.jsonl
 fomo_breaker.json
 fomo_heartbeat.json
+fomo_spec_state.json
 smart_money.json
 fomo_sample_*.json
 fomo.family.har
