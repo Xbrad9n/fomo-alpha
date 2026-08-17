@@ -348,6 +348,63 @@ def cmd_watch(args):
         heartbeat("process stopped")
 
 
+def cmd_whatif(args):
+    """Pure hindsight: replay the spec-trade exit rule against real historical
+    prices for tokens we DIDN'T buy, using the same entry time/size, and show
+    what would have happened. Never touches a wallet."""
+    import os
+    import time
+    from datetime import datetime, timezone
+    from .whatif import run_whatif
+
+    since_ts = None
+    if args.since:
+        since_ts = int(datetime.fromisoformat(args.since).timestamp())
+    elif os.path.exists(args.state_file):
+        try:
+            st = json.load(open(args.state_file))
+            since_ts = int(datetime.fromisoformat(st["started_ts"]).timestamp())
+            print(f"(using entry time from {args.state_file}: {st['started_ts']})")
+        except Exception:
+            pass
+    if since_ts is None:
+        print("No --since given and no readable state file — pass --since <ISO timestamp>.")
+        return
+
+    candidates = {}
+    for tok in args.token:
+        if ":" not in tok:
+            print(f"Skipping bad --token '{tok}' (want SYMBOL:MINT)")
+            continue
+        sym, mint = tok.split(":", 1)
+        candidates[sym] = mint
+    if not candidates:
+        print("No valid --token SYMBOL:MINT entries given.")
+        return
+
+    now_ts = int(time.time())
+    elapsed_min = (now_ts - since_ts) / 60
+    print(f"Replaying {len(candidates)} token(s) since "
+          f"{datetime.fromtimestamp(since_ts, tz=timezone.utc).isoformat()} "
+          f"({elapsed_min:.1f} min of real price data) with {args.sol} SOL entries,\n"
+          f"tier1 {int(args.tier1_frac*100)}% off at +{int(args.tier1_gain*100)}%, "
+          f"trailing {int(args.trail_dd*100)}% off peak, hard stop-loss -{int(args.stop_loss*100)}%.\n")
+    if elapsed_min < 60:
+        print("⚠️  Under an hour of price history — treat this as an early read, "
+              "not a real backtest. Re-run later for a meaningful comparison.\n")
+
+    results = run_whatif(candidates, since_ts, now_ts, entry_sol=args.sol,
+                          tier1_gain=args.tier1_gain, tier1_frac=args.tier1_frac,
+                          trail_dd=args.trail_dd, stop_loss=args.stop_loss)
+    for sym, r in sorted(results.items(), key=lambda kv: kv[1].get("total_return_pct", -999), reverse=True):
+        if r.get("outcome") == "insufficient data":
+            print(f"  {sym:12} — insufficient price data")
+            continue
+        print(f"  {sym:12} price {r['price_change_pct']:+6.2f}%  ->  "
+              f"return {r['total_return_pct']:+6.2f}%  ({r['outcome']}"
+              f"{', tier1 hit' if r['tier1_hit'] else ''})")
+
+
 def cmd_spectrade(args):
     """One speculative entry + an automated tiered exit: sell a fraction at a
     profit target (de-risk / lock in gains), let the rest ride with a trailing
@@ -660,6 +717,16 @@ def main():
     dsh.add_argument("--port", type=int, default=8787, help="port to serve on")
     dsh.add_argument("--wallet", default=None, help="wallet to show balance for (default: bot wallet)")
     dsh.set_defaults(fn=cmd_dashboard)
+    wf = sub.add_parser("whatif", help="hindsight-only: replay the tiered-exit rule against real price history for tokens we didn't buy")
+    wf.add_argument("--token", action="append", default=[], required=True, help="SYMBOL:MINT, repeatable")
+    wf.add_argument("--since", default=None, help="ISO entry timestamp (default: read from --state-file)")
+    wf.add_argument("--state-file", dest="state_file", default="fomo_spec_state.json", help="fall back to this position's started_ts if --since omitted")
+    wf.add_argument("--sol", type=float, default=0.20, help="hypothetical entry size")
+    wf.add_argument("--tier1-gain", dest="tier1_gain", type=float, default=0.5)
+    wf.add_argument("--tier1-frac", dest="tier1_frac", type=float, default=0.5)
+    wf.add_argument("--trail-dd", dest="trail_dd", type=float, default=0.25)
+    wf.add_argument("--stop-loss", dest="stop_loss", type=float, default=0.35)
+    wf.set_defaults(fn=cmd_whatif)
     st = sub.add_parser("spec-trade", help="one speculative entry + automated tiered exit (gated --yes-live)")
     st.add_argument("mint", help="token mint to buy")
     st.add_argument("symbol", help="label for the token")
