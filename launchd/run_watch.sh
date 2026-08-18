@@ -8,4 +8,4 @@ exec /Library/Frameworks/Python.framework/Versions/3.14/bin/python3 -u -m fomo_a
   6V3gqufjXTBXo9jT9w2BZ5M3LzWRBn7yCqJHiKtKoABc \
   42hbDRoqGGkwZLCzt6pAj6QmcPQ2LAW4sUoYBgRXeHkx \
   --live --yes-live \
-  --daily-cap 0.12 --size-sol 0.02 --max-positions 2 --stop-loss 0.35
+  --daily-cap 0.12 --size-sol 0.02 --max-positions 3 --stop-loss 0.35
