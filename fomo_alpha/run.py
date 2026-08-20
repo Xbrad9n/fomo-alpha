@@ -736,6 +736,96 @@ def cmd_spectrade(args):
     print(json.dumps(state, indent=2, default=str))
 
 
+def cmd_sendsol(args):
+    """Send native SOL from the bot wallet to another address. Uses the
+    PUBLIC Solana RPC, not Helius - a plain transfer needs nothing Helius-
+    specific, and Helius may be quota-exhausted (as it was when this was
+    written). Gated behind --yes-live like every other real-money command."""
+    import base64
+    import requests
+    from .wallet import load, pubkey
+
+    PUBLIC_RPC = "https://api.mainnet-beta.solana.com"
+    FEE_LAMPORTS = 5000
+
+    def rpc(method, params):
+        r = requests.post(PUBLIC_RPC, json={"jsonrpc": "2.0", "id": "1",
+                                             "method": method, "params": params},
+                          timeout=30)
+        r.raise_for_status()
+        res = r.json()
+        if "error" in res:
+            raise RuntimeError(res["error"])
+        return res.get("result")
+
+    pk = pubkey()
+    if pk is None:
+        print("No wallet found.")
+        return
+
+    try:
+        from solders.pubkey import Pubkey
+        dest = Pubkey.from_string(args.destination)
+    except Exception as e:
+        print(f"Invalid destination address '{args.destination}': {e}")
+        return
+
+    bal_lamports = rpc("getBalance", [pk])["value"]
+    bal_sol = bal_lamports / 1_000_000_000
+
+    if args.amount is not None:
+        amount_lamports = int(round(args.amount * 1_000_000_000))
+    else:
+        amount_lamports = bal_lamports - FEE_LAMPORTS
+
+    if amount_lamports <= 0:
+        print(f"Nothing to send — balance {bal_sol:.9f} SOL, "
+              f"needs at least {FEE_LAMPORTS} lamports for the fee.")
+        return
+    if amount_lamports + FEE_LAMPORTS > bal_lamports:
+        print(f"Amount + fee ({(amount_lamports + FEE_LAMPORTS)/1e9:.9f} SOL) "
+              f"exceeds balance ({bal_sol:.9f} SOL).")
+        return
+
+    amount_sol = amount_lamports / 1_000_000_000
+    leftover_sol = (bal_lamports - amount_lamports) / 1_000_000_000
+    print(f"From: {pk}")
+    print(f"To:   {args.destination}")
+    print(f"Current balance: {bal_sol:.9f} SOL")
+    print(f"Sending:         {amount_sol:.9f} SOL")
+    print(f"Leaves behind:   {leftover_sol:.9f} SOL (fee + any remainder)")
+
+    if not args.yes_live:
+        print("\n⚠️  This is a REAL, irreversible transfer. Re-run with --yes-live to send.")
+        return
+
+    from solders.system_program import transfer, TransferParams
+    from solders.message import Message
+    from solders.transaction import Transaction
+    from solders.hash import Hash
+
+    kp = load()
+    ix = transfer(TransferParams(from_pubkey=kp.pubkey(), to_pubkey=dest,
+                                 lamports=amount_lamports))
+    blockhash_res = rpc("getLatestBlockhash", [{"commitment": "finalized"}])
+    blockhash = Hash.from_string(blockhash_res["value"]["blockhash"])
+    msg = Message.new_with_blockhash([ix], kp.pubkey(), blockhash)
+    tx = Transaction.new_unsigned(msg)
+    tx.sign([kp], blockhash)
+    b64 = base64.b64encode(bytes(tx)).decode()
+
+    try:
+        sig = rpc("sendTransaction", [b64, {"encoding": "base64",
+                                             "skipPreflight": False,
+                                             "maxRetries": 3}])
+    except Exception as e:
+        print(f"\n❌ Send failed: {e}")
+        return
+
+    print(f"\n✅ Sent. txid: {sig}")
+    print(f"Confirm on-chain: https://solscan.io/tx/{sig}")
+
+
 def cmd_livebuy(args):
     """ONE real buy with real SOL. Gated behind --yes-live. Screens first,
     enforces the hard cap, signs, sends, prints the on-chain txid."""
@@ -938,6 +1028,11 @@ def main():
     st.add_argument("--resume", action="store_true", help="don't buy - resume monitoring an existing open position from --state-file (rule/holding come from the saved state, not these flags)")
     st.add_argument("--yes-live", dest="yes_live", action="store_true", help="REQUIRED to actually spend")
     st.set_defaults(fn=cmd_spectrade)
+    ss = sub.add_parser("send-sol", help="send native SOL from the bot wallet elsewhere (gated --yes-live)")
+    ss.add_argument("destination", help="destination Solana address")
+    ss.add_argument("--amount", type=float, default=None, help="SOL to send (default: entire balance minus network fee)")
+    ss.add_argument("--yes-live", dest="yes_live", action="store_true", help="REQUIRED to actually send")
+    ss.set_defaults(fn=cmd_sendsol)
     lb = sub.add_parser("livebuy", help="ONE real buy (gated behind --yes-live)")
     lb.add_argument("mint", help="token mint to buy")
     lb.add_argument("symbol", help="label for the token")
