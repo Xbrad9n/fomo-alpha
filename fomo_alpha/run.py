@@ -405,6 +405,151 @@ def cmd_whatif(args):
               f"{', tier1 hit' if r['tier1_hit'] else ''})")
 
 
+def cmd_scalptrade(args):
+    """One fast entry + a fixed exit: take-profit, stop-loss, or a hard time
+    limit, whichever hits first - no tiers, no trailing, single all-or-
+    nothing sell. Built for short (minutes, not days) momentum scalps.
+    Independent of the copy-bot's circuit breaker, same as spec-trade."""
+    import os
+    import time
+    from datetime import datetime, timezone
+    from .helius import Helius
+    from .wallet import load, pubkey
+    from .executor import Executor, ExecConfig
+    from . import jupiter
+    from .honeypot import screen as honeypot_screen
+    from .scalp_screen import scalp_screen
+
+    if not args.yes_live:
+        print("⚠️  This spends REAL SOL. Re-run with --yes-live to confirm.")
+        print(f"     {args.sol} SOL of {args.symbol} ({args.mint}), "
+              f"take-profit +{int(args.take_profit*100)}%, "
+              f"stop-loss -{int(args.stop_loss*100)}%, "
+              f"hard time limit {args.max_seconds}s.")
+        return
+
+    pk = pubkey()
+    if pk is None:
+        print("No wallet found. Create one first: wallet-new")
+        return
+    kp = load()
+    h = Helius()
+    ex = Executor(helius=h, keypair=kp,
+                  cfg=ExecConfig(dry_run=False, max_trade_sol=max(args.sol, args.max_sol),
+                                 slippage_bps=args.slippage_bps))
+
+    print(f"Pre-buy screen: honeypot filter + scalp checks (bundler coordination, "
+          f"LP-safety heuristic) on {args.symbol} ({args.mint[:8]})…")
+    hp = honeypot_screen(args.mint, h)
+    sc = scalp_screen(args.mint, h)
+    print(f"  honeypot: {hp['verdict']}")
+    print(f"  scalp screen: {sc['verdict']}  bundler={sc['bundler']['detail']}")
+    print(f"                lp_heuristic={sc['lp_heuristic']['detail']}")
+    if hp["verdict"] == "BLOCK":
+        print("\nRefused: honeypot filter BLOCK. Nothing spent.")
+        return
+    if sc["verdict"] == "BLOCK":
+        print("\nRefused: scalp screen BLOCK (bundler-coordination signal detected "
+              f"- {sc['bundler']['detail']}). Nothing spent.")
+        return
+    if sc["verdict"] == "WARN":
+        print("\n⚠️  WARN: LP lock/burn status unverified at our API tier - "
+              "proceeding anyway per --yes-live, but this is a real unknown, not a clean bill.")
+
+    print(f"\nLIVE buy: {args.sol} SOL of {args.symbol} ({args.mint[:8]}) from {pk[:8]}…")
+    r = ex.buy(args.mint, args.symbol, args.sol)
+    print(json.dumps(r, indent=2, default=str))
+    if r.get("status") != "sent":
+        print("\nNot sent — refused by the honeypot screen or no route. Nothing spent.")
+        return
+    print(f"\n✅ Entry sent. https://solscan.io/tx/{r['txid']}")
+
+    entry_sol = r["size_sol"]
+    tokens_raw = None
+    decimals = 0
+    for attempt in range(6):
+        time.sleep(3)
+        try:
+            raw, dec = h.token_balance(pk, args.mint)
+            if raw and raw > 0:
+                tokens_raw, decimals = raw, dec
+                break
+        except Exception:
+            pass
+    if not tokens_raw:
+        print("\n⚠️  Could not confirm on-chain token balance after the buy — "
+              "check solscan manually. Not starting the exit monitor.")
+        return
+
+    start_time = time.time()
+    state = {
+        "mint": args.mint, "symbol": args.symbol, "decimals": decimals,
+        "entry_sol_total": entry_sol, "tokens_raw": tokens_raw,
+        "take_profit": args.take_profit, "stop_loss": args.stop_loss,
+        "max_seconds": args.max_seconds,
+        "started_ts": datetime.now(timezone.utc).isoformat(),
+    }
+
+    def save_state(extra=None):
+        s = dict(state)
+        if extra:
+            s.update(extra)
+        try:
+            json.dump(s, open(args.state_file, "w"), indent=2, default=str)
+        except OSError:
+            pass
+
+    save_state()
+    print(f"\nHolding confirmed: {tokens_raw} raw units ({decimals} decimals). "
+          f"Scalp window open: {args.max_seconds}s, checking every {args.interval}s.\n"
+          f"  take-profit: +{int(args.take_profit*100)}%\n"
+          f"  stop-loss:   -{int(args.stop_loss*100)}%\n"
+          f"  hard exit at {args.max_seconds}s regardless of price\n"
+          f"Ctrl+C to stop (position stays open; state saved to {args.state_file}).\n")
+
+    try:
+        while True:
+            time.sleep(args.interval)
+            elapsed = time.time() - start_time
+            try:
+                ok, q = jupiter.quote(args.mint, jupiter.WSOL, tokens_raw,
+                                      slippage_bps=args.slippage_bps)
+                if not ok:
+                    print(f"  [WARN] no sell-quote route this cycle ({elapsed:.0f}s elapsed): {q}")
+                    if elapsed >= args.max_seconds:
+                        print("  time limit hit with no sell route available — keep trying next cycle.")
+                    continue
+                cur_sol = int(q.get("outAmount", 0)) / 1_000_000_000
+                pnl_pct = (cur_sol / entry_sol - 1) * 100 if entry_sol else 0.0
+                print(f"  t={elapsed:.0f}s  value={cur_sol:.5f} SOL  pnl={pnl_pct:+.1f}%")
+
+                reason = None
+                if pnl_pct / 100 >= args.take_profit:
+                    reason = "TAKE PROFIT"
+                elif pnl_pct / 100 <= -args.stop_loss:
+                    reason = "STOP LOSS"
+                elif elapsed >= args.max_seconds:
+                    reason = "TIME LIMIT"
+
+                if reason:
+                    r = ex.sell(args.mint, args.symbol, tokens_raw)
+                    print(f"  🏁 {reason} ({pnl_pct:+.1f}% at t={elapsed:.0f}s) -> "
+                          f"{r.get('status')}  {json.dumps(r, default=str)}")
+                    save_state({"closed_ts": datetime.now(timezone.utc).isoformat(),
+                               "closed_reason": reason, "closed_pnl_pct": round(pnl_pct, 2)})
+                    break
+            except Exception as e:
+                print(f"  [WARN] monitor cycle error at t={elapsed:.0f}s: {type(e).__name__}: {e}")
+                if elapsed >= args.max_seconds:
+                    print("  past the time limit during an error — will force-exit next clean cycle.")
+    except KeyboardInterrupt:
+        print("\nMonitor stopped (Ctrl+C) — position left open, state saved. "
+              f"No --resume for scalp-trade yet; check {args.state_file} and solscan.")
+        return
+
+    print("\nPosition closed.")
+
+
 def cmd_spectrade(args):
     """One speculative entry + an automated tiered exit: sell a fraction at a
     profit target (de-risk / lock in gains), let the rest ride with a trailing
@@ -747,6 +892,19 @@ def main():
     dsh.add_argument("--port", type=int, default=8787, help="port to serve on")
     dsh.add_argument("--wallet", default=None, help="wallet to show balance for (default: bot wallet)")
     dsh.set_defaults(fn=cmd_dashboard)
+    sct = sub.add_parser("scalp-trade", help="one fast entry + fixed take-profit/stop-loss/time-limit exit (gated --yes-live)")
+    sct.add_argument("mint", help="token mint to buy")
+    sct.add_argument("symbol", help="label for the token")
+    sct.add_argument("--sol", type=float, required=True, help="SOL to spend on entry")
+    sct.add_argument("--max-sol", dest="max_sol", type=float, default=0.15, help="hard cap (safety clamp)")
+    sct.add_argument("--take-profit", dest="take_profit", type=float, default=0.40, help="sell 100%% at this gain fraction, e.g. 0.40 = +40%%")
+    sct.add_argument("--stop-loss", dest="stop_loss", type=float, default=0.20, help="sell 100%% at this loss fraction, e.g. 0.20 = -20%%")
+    sct.add_argument("--max-seconds", dest="max_seconds", type=int, default=600, help="hard time limit - force-exit regardless of price")
+    sct.add_argument("--interval", type=int, default=20, help="poll seconds")
+    sct.add_argument("--slippage-bps", dest="slippage_bps", type=int, default=150, help="max slippage, basis points")
+    sct.add_argument("--state-file", dest="state_file", default="fomo_scalp_state.json", help="where to persist position state")
+    sct.add_argument("--yes-live", dest="yes_live", action="store_true", help="REQUIRED to actually spend")
+    sct.set_defaults(fn=cmd_scalptrade)
     wf = sub.add_parser("whatif", help="hindsight-only: replay the tiered-exit rule against real price history for tokens we didn't buy")
     wf.add_argument("--token", action="append", default=[], required=True, help="SYMBOL:MINT, repeatable")
     wf.add_argument("--since", default=None, help="ISO entry timestamp (default: read from --state-file)")
