@@ -286,10 +286,18 @@ def cmd_watch(args):
 
     seen = {}  # address -> set of seen tx signatures
     for addr in addresses:
-        txns = h.address_transactions(addr, tx_type="SWAP", limit=25) or []
+        try:
+            txns = h.address_transactions(addr, tx_type="SWAP", limit=25) or []
+        except Exception as e:
+            # An API outage at startup must not crash the process - under
+            # launchd's KeepAlive this would crash-loop forever. Fall back to
+            # an empty baseline (all future signals treated as new) instead.
+            print(f"  [WARN] couldn't fetch baseline for {addr[:8]}: "
+                  f"{type(e).__name__}: {e} — starting with an empty baseline.")
+            txns = []
         seen[addr] = {tx.get("signature") for tx in txns}
 
-        if args.replay > 0:
+        if args.replay > 0 and txns:
             recent = list(reversed(trade_signals_from_txns(txns, addr)))
             recent = recent[-args.replay * 2:]   # oldest first, room for buys+sells
             print(f"Replaying recent trades from {addr[:8]} through the full mirror (DRY-RUN):\n")
