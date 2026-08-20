@@ -143,6 +143,25 @@ def _holdings_with_prices():
     return out
 
 
+_BALANCE_CACHE = {"ts": 0.0, "value": None}
+_BALANCE_CACHE_TTL = 30   # seconds - getBalance was firing on every 4s client
+                          # poll (900/hr per open tab), a real contributor to
+                          # burning through Helius's monthly credit quota
+
+
+def _cached_balance(wallet, helius):
+    now = time.time()
+    if now - _BALANCE_CACHE["ts"] < _BALANCE_CACHE_TTL:
+        return _BALANCE_CACHE["value"]
+    try:
+        val = helius.rpc("getBalance", [wallet]).get("value", 0) / 1e9
+    except Exception:
+        val = _BALANCE_CACHE["value"]   # keep stale value on error rather than blanking it
+    _BALANCE_CACHE["ts"] = now
+    _BALANCE_CACHE["value"] = val
+    return val
+
+
 def collect_data(wallet=None, helius=None):
     trades = _read_trades()
     breaker = _read_breaker()
@@ -153,12 +172,7 @@ def collect_data(wallet=None, helius=None):
     sells = [t for t in trades if t.get("action") == "sell"
              and t.get("status") in ("would_sell", "sent")]
     refused = [t for t in trades if t.get("status") == "refused"]
-    bal = None
-    if wallet and helius is not None:
-        try:
-            bal = helius.rpc("getBalance", [wallet]).get("value", 0) / 1e9
-        except Exception:
-            bal = None
+    bal = _cached_balance(wallet, helius) if (wallet and helius is not None) else None
     mode = trades[0].get("mode") if trades else "IDLE"
     return {
         "mode": mode,
